@@ -1,297 +1,216 @@
-# Gateway API with AWS Load Balancer Controller
+# Kubernetes Ingress — Evolution & Problems
 
-## What is Gateway API and why does it exist?
+## Stage 1: Old ALB Ingress Controller
 
-Old way (Ingress) put everything in annotations — scheme, target type, certificates, WAF — all crammed into one resource. It worked but it was messy and gave no separation between who manages the load balancer vs who manages the app routing.
+Created an ALB but had serious problems:
 
-Gateway API splits those concerns into separate resources, each owned by a different team:
+- **target-type: instance** — ALB registered EC2 nodes, not pods. Traffic had to go through NodePort on every node before reaching the pod (extra hop)
+- **One ALB per app** — no concept of grouping. 10 apps = 10 ALBs = high cost
+- **v1beta1 API** — flat backend syntax, no pathType, ingressClassName via annotation. This API was removed in K8s 1.22
 
 ```
-Platform team  →  GatewayClass, Gateway, LoadBalancerConfiguration
-App team       →  TargetGroupConfiguration, HTTPRoute
+Internet → ALB (per app) → EC2 node (NodePort) → pod
 ```
 
 ---
 
-## Kubernetes resource vs AWS resource — side by side
+## Stage 2: AWS Load Balancer Controller (Current)
 
-| Kubernetes Resource | AWS Resource Created | Who manages it |
+Fixed all the above problems:
+
+- **target-type: ip** — ALB routes directly to pod IP, no NodePort needed
+- **group.name** — multiple apps share one ALB, much cheaper
+- **v1 API** — proper pathType, nested backend, ingressClassName in spec
+
+```
+Internet → ALB (shared) → pod (directly)
+```
+
+But Ingress itself still has problems — see below.
+
+---
+
+## Problems with Ingress API (Why Move to Gateway)
+
+**1. Annotation hell**
+Any feature beyond basic host/path routing goes into annotations — no validation, no schema, easy to mistype. And annotations are vendor-specific, so nginx annotations don't work on ALB and vice versa.
+
+**2. No role separation**
+Infra config (TLS, ports, scheme) and app routing rules live in the same Ingress file. Dev team and infra team both touch the same resource — causes conflicts in real teams.
+
+**3. Not extensible**
+Ingress was designed for simple use cases. Advanced routing (header-based, weight-based canary, traffic splitting) is not in the spec — every vendor hacks it in differently via annotations.
+
+---
+
+## Stage 3: Gateway API (Future)
+
+Splits the Ingress into 3 clean resources:
+
+| Resource | Owner | Purpose |
 |---|---|---|
-| `GatewayClass` | Nothing — just tells controller which provider (ALB) | Platform team |
-| `Gateway` | ALB + Security Group | Platform team |
-| `Gateway.listeners` | ALB Listener (port 80 / 443) | Platform team |
-| `LoadBalancerConfiguration` | ALB settings (scheme, IP type) | Platform team |
-| `HTTPRoute` | ALB Listener Rule | App team |
-| `TargetGroupConfiguration` | Target Group (ip mode) | App team |
-| `Service` | ALB Target Group registration | App team |
+| `GatewayClass` | Cluster Admin | Which controller to use |
+| `Gateway` | Infra Team | LB config — ports, TLS, scheme |
+| `HTTPRoute` | Dev Team | Routing rules — host, path, backend |
+
+```
+Internet → ALB (Gateway) → pod
+```
+
+Same ALB underneath — only the K8s side is cleaner. Dev team only touches HTTPRoute, infra team owns Gateway. No annotation hacks needed.
+
+**Status:** GA since K8s 1.31. Ingress is in maintenance mode — no new features.
 
 ---
 
-## What each resource does — in plain AWS terms
+## What Changed in the API (Interview)
 
-**GatewayClass** — tells the controller which load balancer type to use. `controllerName: gateway.k8s.aws/alb` means "use AWS ALB". One per cluster.
+| | v1beta1 (old) | v1 (current) |
+|---|---|---|
+| apiVersion | `extensions/v1beta1` → `networking.k8s.io/v1beta1` | `networking.k8s.io/v1` |
+| backend | flat: `serviceName`, `servicePort` | nested: `service.name`, `service.port.number` |
+| pathType | not required | mandatory |
+| ingressClassName | annotation | spec field |
 
-**Gateway** — creates the actual ALB and listener (port 80/443) in AWS. Once `PROGRAMMED=True` you'll see the ALB DNS name in `kubectl get gateway`.
+## pathType
 
-**LoadBalancerConfiguration** — ALB-level settings like scheme (internet-facing vs internal), IP type, WAF. In LBC v3.x annotations on Gateway are ignored — all settings must go here.
+| pathType | Behavior |
+|---|---|
+| `Exact` | `/api` matches only `/api` |
+| `Prefix` | `/api` matches `/api`, `/api/users`, `/api/orders` |
+| `ImplementationSpecific` | controller decides |
 
-**HTTPRoute** — creates the ALB Listener Rule. Defines which path or hostname goes to which service. Also supports header-based routing and weighted routing for canary deployments.
 
-**TargetGroupConfiguration** — controls how pods register in the ALB Target Group. `targetType: ip` registers pod IPs directly, so traffic goes straight to the pod without a NodePort hop.
+# Why Move from Kubernetes Ingress to Gateway API
 
-### How they connect
+## TL;DR
 
-```
-User request
-    ↓
-Route53 / DNS
-    ↓
-ALB  ←────────────────  Gateway + LoadBalancerConfiguration
-    ↓
-ALB Listener (port 80)  ←──  Gateway.listeners
-    ↓
-ALB Listener Rule  ←────────  HTTPRoute
-    ↓
-Target Group  ←─────────────  TargetGroupConfiguration
-    ↓
-Pod IP directly
-```
+> Ingress API is **feature-frozen** — it works today and will continue to work, but no new features will ever be added. All Kubernetes networking innovation is happening in **Gateway API**. Existing Ingress setups don't need immediate migration, but new projects should start with Gateway API directly.
 
 ---
 
-## File structure
+## Current State of Ingress API
 
-```
-03-gateway-api/
-├── gatewayclass.yaml               # GatewayClass — one per cluster
-├── loadbalancerconfiguration.yaml  # ALB settings (scheme, IP type)
-├── gateway.yaml                    # ALB + Listener
-├── app1/
-│   └── manifest.yaml               # Deployment, Service, TargetGroupConfiguration, HTTPRoute
-└── app2/
-    └── manifest.yaml               # Deployment, Service, TargetGroupConfiguration, HTTPRoute
-```
+| Aspect | Status |
+|---|---|
+| Bug fixes | ✅ Active |
+| Security patches | ✅ Active |
+| New features | ❌ Frozen |
+| Active development | ❌ Stopped |
+
+The Kubernetes community has officially stated:
+> *"Ingress is frozen. No new features will be added. Gateway API is the future."*
+
+**Gateway API** became **GA (Generally Available)** in **Kubernetes 1.28 (2023)** and is now where all active development happens.
 
 ---
 
-## Setup steps
+## Key Reasons to Move
 
-### Step 1: Install Gateway API CRDs
+### 1. Feature Frozen
+- Ingress gets **only** bug fixes and security patches
+- No new capabilities will ever be added
+- Gateway API is where all new Kubernetes networking features land
 
-CRDs teach Kubernetes about new resource types. Without them, Kubernetes has no idea what a `Gateway` or `HTTPRoute` is.
+### 2. Role Separation (Real Production Benefit)
 
-```bash
-# Must be v1.5.0 — earlier versions missing TLSRoute v1 which LBC v3.x requires
-kubectl apply --server-side=true \
-  -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
+**Old Ingress** — everything mixed in one resource, app developer needs AWS/infra knowledge:
 
-# Verify — should see 8+ CRDs
-kubectl get crd | grep gateway
+```yaml
+# Developer had to know infra details
+annotations:
+  alb.ingress.kubernetes.io/scheme: internet-facing
+  alb.ingress.kubernetes.io/target-type: ip
+spec:
+  rules:          # routing also in the same resource
+  - host: myapp.com
 ```
 
-Expected output:
+**Gateway API** — clean separation of concerns:
+
 ```
-gatewayclasses.gateway.networking.k8s.io
-gateways.gateway.networking.k8s.io
-httproutes.gateway.networking.k8s.io
-tlsroutes.gateway.networking.k8s.io   ← must be v1 not v1alpha2
-```
-
-### Step 2: Install AWS-specific CRDs
-
-These are extra CRDs that only exist for AWS — `LoadBalancerConfiguration`, `TargetGroupConfiguration`, `ListenerRuleConfiguration`.
-
-```bash
-kubectl apply \
-  -f https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/refs/heads/main/config/crd/gateway/gateway-crds.yaml
-
-# Verify TLSRoute is v1 (required by LBC v3.x)
-kubectl get crd tlsroutes.gateway.networking.k8s.io -o yaml | grep "name: v1"
-# Must show: name: v1
+Platform/Infra Team  →  GatewayClass + Gateway  (AWS annotations live here)
+App/Dev Team         →  HTTPRoute only           (zero AWS knowledge needed)
 ```
 
-### Step 3: Create IAM Policy
+| Role | Resource | Owns |
+|---|---|---|
+| Infrastructure Team | `GatewayClass` | Controller config, provider |
+| Platform/Ops Team | `Gateway` | Load balancer config, TLS, ports |
+| App/Dev Team | `HTTPRoute` | Routing rules, path matching |
 
-LBC needs IAM permissions to create and manage ALBs, Target Groups, and Security Groups in your account.
+### 3. Richer Routing — No More Annotation Hacks
 
-```bash
-curl -O https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/main/docs/install/iam_policy.json
+| Feature | Ingress | Gateway API |
+|---|---|---|
+| Canary deployments | Annotation hack | Native spec |
+| Header matching | Annotation hack | Native spec |
+| Traffic splitting | Annotation hack | Native spec |
+| Retries & timeouts | Annotation hack | Native spec |
+| Redirects | Annotation hack | Native spec |
 
-aws iam create-policy \
-  --policy-name AWSLoadBalancerControllerIAMPolicy \
-  --policy-document file://iam_policy.json
-```
+### 4. Multi-Protocol Support
 
-### Step 4: Create Service Account with IAM Role (IRSA)
+| Protocol | Ingress | Gateway API |
+|---|---|---|
+| HTTP/HTTPS | ✅ | ✅ |
+| TCP | ❌ | ✅ |
+| UDP | ❌ | ✅ |
+| gRPC | ❌ | ✅ |
 
-This links a Kubernetes ServiceAccount to an IAM Role so the LBC pod can call AWS APIs.
+---
 
-```bash
-eksctl create iamserviceaccount \
-  --cluster=roboshop-dev \
-  --namespace=kube-system \
-  --name=aws-load-balancer-controller \
-  --attach-policy-arn=arn:aws:iam::160885265516:policy/AWSLoadBalancerControllerIAMPolicy \
-  --approve \
-  --region=us-east-1
+## API Version History (for reference)
 
-# If it says "already exists" with a stale CloudFormation stack:
-# 1. Find the stack
-aws cloudformation list-stacks --region us-east-1 \
-  --stack-status-filter CREATE_COMPLETE \
-  --query "StackSummaries[?contains(StackName,'aws-load-balancer-controller')].StackName" \
-  --output text
+```yaml
+# OLD — deprecated, removed in k8s 1.22
+apiVersion: extensions/v1beta1
 
-# 2. Disable termination protection
-aws cloudformation update-termination-protection \
-  --no-enable-termination-protection \
-  --stack-name eksctl-roboshop-dev-addon-iamserviceaccount-kube-system-aws-load-balancer-controller \
-  --region us-east-1
+# INTERMEDIATE — also deprecated
+apiVersion: networking.k8s.io/v1beta1
 
-# 3. Delete the stale stack
-aws cloudformation delete-stack \
-  --stack-name eksctl-roboshop-dev-addon-iamserviceaccount-kube-system-aws-load-balancer-controller \
-  --region us-east-1
+# CURRENT — still valid, but feature-frozen
+apiVersion: networking.k8s.io/v1
 
-aws cloudformation wait stack-delete-complete \
-  --stack-name eksctl-roboshop-dev-addon-iamserviceaccount-kube-system-aws-load-balancer-controller \
-  --region us-east-1
-
-# 4. Run eksctl create again
-
-# Verify SA has the annotation
-kubectl get sa aws-load-balancer-controller -n kube-system -o yaml | grep "eks.amazonaws.com"
-```
-
-### Step 5: Install LBC via Helm
-
-```bash
-helm repo add eks https://aws.github.io/eks-charts
-helm repo update
-
-VPC_ID=$(aws ssm get-parameter --name /roboshop/dev/vpc_id \
-  --region us-east-1 --query Parameter.Value --output text)
-
-helm upgrade --install aws-load-balancer-controller eks/aws-load-balancer-controller \
-  -n kube-system \
-  --set clusterName=roboshop-dev \
-  --set serviceAccount.create=false \
-  --set serviceAccount.name=aws-load-balancer-controller \
-  --set region=us-east-1 \
-  --set vpcId=$VPC_ID \
-  --set controllerConfig.featureGates.ALBGatewayAPI=true \
-  --set controllerConfig.featureGates.NLBGatewayAPI=true
-
-kubectl rollout status deployment aws-load-balancer-controller -n kube-system
-kubectl get pods -n kube-system | grep aws-load-balancer
-```
-
-Note: `vpcId` is required for private clusters — without it the controller can't auto-discover the VPC.
-
-
-### Step 6: Create GatewayClass
-
-One per cluster. Tells Kubernetes that anything referencing `aws-alb` should be handled by the AWS LBC.
-
-```bash
-kubectl apply -f gatewayclass.yaml
-
-# Wait for ACCEPTED=True before moving on
-kubectl get gatewayclass aws-alb
-```
-
-### Step 7: Create LoadBalancerConfiguration
-
-ALB-level settings. This is where you set internet-facing vs internal. Annotations on the Gateway itself are ignored in LBC v3.x — must use this resource.
-
-```bash
-kubectl apply -f loadbalancerconfiguration.yaml
-```
-
-### Step 8: Create Gateway
-
-This actually creates the ALB in AWS. Takes 1-2 minutes. The ADDRESS field shows the ALB DNS once it's ready.
-
-```bash
-kubectl apply -f gateway.yaml
-
-# Watch until PROGRAMMED=True and ADDRESS appears
-kubectl get gateway -w
-```
-
-### Step 9: Deploy app1
-
-```bash
-kubectl apply -f app1/manifest.yaml
-
-# Verify route attached to gateway
-kubectl get httproute app1-route
-```
-
-### Step 10: Deploy app2
-
-```bash
-kubectl apply -f app2/manifest.yaml
-
-kubectl get httproute app2-route
-```
-
-### Step 11: Test
-
-```bash
-ALB=$(kubectl get gateway my-gateway -o jsonpath='{.status.addresses[0].value}')
-echo "ALB DNS: $ALB"
-
-# Test by hostname (make sure DNS points to ALB)
-curl -H "Host: app1.daws88s.online" http://$ALB
-curl -H "Host: app2.daws88s.online" http://$ALB
-
-kubectl get gatewayclass,gateway,httproute,targetgroupconfiguration
+# FUTURE — actively developed
+apiVersion: gateway.networking.k8s.io/v1
 ```
 
 ---
 
-## Cleanup
+## Ingress vs Gateway API — Full Comparison
 
-```bash
-# App resources
-kubectl delete httproute app1-route app2-route
-kubectl delete targetgroupconfiguration app1-tgconfig app2-tgconfig
-kubectl delete svc app1 app2
-kubectl delete deployment app1 app2
+| | Ingress | Gateway API |
+|---|---|---|
+| API version | `networking.k8s.io/v1` | `gateway.networking.k8s.io/v1` |
+| Status | Stable, feature-frozen | GA since k8s 1.28, actively developed |
+| Routing config | Inside Ingress spec | Separate `HTTPRoute` resource |
+| Controller config | Annotation-based | `GatewayClass` resource |
+| Load balancer config | Annotation-based | `Gateway` resource |
+| Role separation | ❌ None | ✅ Class / Gateway / Route |
+| Traffic splitting | ❌ Annotation hack | ✅ Native |
+| Protocol support | HTTP/HTTPS only | HTTP, TCP, UDP, gRPC |
 
-# Gateway — deletion triggers ALB deletion in AWS (wait ~1 min for ALB to be removed)
-kubectl delete gateway my-gateway
-kubectl delete loadbalancerconfiguration my-alb-config
-kubectl delete gatewayclass aws-alb
+---
 
-# LBC
-helm uninstall aws-load-balancer-controller -n kube-system
+## Migration Recommendation
 
-# Service account + IAM role
-eksctl delete iamserviceaccount \
-  --name aws-load-balancer-controller \
-  --namespace kube-system \
-  --cluster roboshop-dev \
-  --region us-east-1
+| Situation | Recommendation |
+|---|---|
+| Existing Ingress in production | ✅ No rush — it still works fine |
+| New cluster / new project | 🚀 Start with Gateway API directly |
+| Planning for long term | 📅 Plan migration to Gateway API |
 
-# IAM policy — delete non-default versions first, then the policy
-for v in $(aws iam list-policy-versions \
-  --policy-arn arn:aws:iam::160885265516:policy/AWSLoadBalancerControllerIAMPolicy \
-  --query 'Versions[?IsDefaultVersion==`false`].VersionId' \
-  --output text); do
-  aws iam delete-policy-version \
-    --policy-arn arn:aws:iam::160885265516:policy/AWSLoadBalancerControllerIAMPolicy \
-    --version-id $v
-done
-aws iam delete-policy \
-  --policy-arn arn:aws:iam::160885265516:policy/AWSLoadBalancerControllerIAMPolicy
+---
 
-# CRDs — patch finalizers first to avoid getting stuck, then delete
-kubectl delete -f https://raw.githubusercontent.com/kubernetes-sigs/aws-load-balancer-controller/refs/heads/main/config/crd/gateway/gateway-crds.yaml
+## Analogy
 
-for crd in $(kubectl get crd | grep gateway.networking.k8s.io | awk '{print $1}'); do
-  kubectl patch crd $crd -p '{"metadata":{"finalizers":[]}}' --type=merge
-done
-kubectl delete -f https://github.com/kubernetes-sigs/gateway-api/releases/download/v1.5.0/standard-install.yaml
-```
+Think of it like **Python 2 vs Python 3**:
+- **Python 2** → still worked, got security patches, no new features → eventually EOL
+- **Ingress** → same path — works today, but Gateway API is the future
+
+---
+
+## One Line Summary
+
+> *"Ingress is a stable legacy system — reliable but going nowhere. Gateway API is the future — better role separation, richer features, and all active Kubernetes networking development. Migrate when you can, but don't panic if you haven't yet."*
